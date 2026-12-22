@@ -23,7 +23,7 @@ export async function createModel(ort: OnnxRuntime, bytes: Uint8Array): Promise<
   const session = await ort.InferenceSession.create(bytes);
   return {
     async score(inputs: ModelInputs) {
-      const tensor = (data: BigInt64Array) => new ort.Tensor("int64", data, [inputs.rows, data.length / inputs.rows]);
+      const tensor = (data: BigInt64Array) => new ort.Tensor("int64", data, [1, data.length]);
       const output = await session.run({
         left: tensor(inputs.left),
         right: tensor(inputs.right),

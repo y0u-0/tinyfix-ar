@@ -60,7 +60,6 @@ export async function nodeEngine(): Promise<{ engine: Engine; model: Model; bund
     rightWindow: bundle.rightWindow,
     visibleRight: fixtures.source.visible_right,
     thresholds,
-    batchSize: 2048,
   });
   return { engine, model, bundle };
 }

@@ -92,8 +92,8 @@ def judged(fixer: Fixer, tokens: list[str]) -> dict:
 def fix_as_typed(fixer: Fixer, tokens: list[str], thresholds: Thresholds) -> tuple[list[str], list[dict]]:
     """Fixes left to right: each word is judged after the words before it have been fixed, as in the typing app.
 
-    The whole text is judged again after every change, because the int8 model quantizes its activations per batch:
-    a word's margin depends on the other words scored with it, so only the same batches give the same margins.
+    The whole text is judged again after every change. The browser engine judges each word once, so this also checks
+    that one pass is enough.
     """
     fixed = list(tokens)
     judgements = {judgement.position: judgement for judgement in fixer.judge(fixed)}

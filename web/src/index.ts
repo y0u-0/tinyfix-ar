@@ -73,8 +73,6 @@ export interface TinyfixAr {
 
 const DEFAULT_BASE_URL = "https://huggingface.co/ali77a/tinyfix-ar/resolve/v1.0.0/";
 const DEFAULT_VISIBLE_RIGHT = 2;
-/** Fixer.batch_size. Margins depend on the batch (see Engine.fix), so it has to match. */
-const BATCH_SIZE = 2048;
 
 function resolveBase(baseUrl: string | URL): URL {
   const base = String(baseUrl).replace(/\/?$/, "/");
@@ -95,7 +93,6 @@ export async function loadTinyfixAr(options: LoadOptions = {}): Promise<TinyfixA
     rightWindow: bundle.rightWindow,
     visibleRight: options.visibleRight ?? DEFAULT_VISIBLE_RIGHT,
     thresholds,
-    batchSize: BATCH_SIZE,
   });
 
   return {

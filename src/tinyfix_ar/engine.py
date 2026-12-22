@@ -72,8 +72,18 @@ def torch_scorer(model: WrongWordModel) -> Scorer:
 
 
 def onnx_scorer(path: Path) -> Scorer:
+    """Scores one row at a time, as the browser engine does.
+
+    The int8 model quantizes its activations per batch, so scoring rows together would make a
+    word's margin depend on the words beside it.
+    """
     session = ort.InferenceSession(str(path), providers=["CPUExecutionProvider"])
-    return lambda inputs: session.run(None, inputs)[0]
+
+    def score(inputs: dict[str, np.ndarray]) -> np.ndarray:
+        rows = range(len(inputs[INPUTS[0]]))
+        return np.concatenate([session.run(None, {name: values[row : row + 1] for name, values in inputs.items()})[0] for row in rows])
+
+    return score
 
 
 def load_model(run: Path) -> WrongWordModel:
