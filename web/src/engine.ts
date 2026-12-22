@@ -3,16 +3,18 @@
 import type { Lexicon } from "./lexicon.js";
 import { PAD, START } from "./text.js";
 
-/** Rows of token ids, one per judged word, flattened row by row. */
+/** The token ids the model reads to judge one word. */
 export interface ModelInputs {
-  rows: number;
   left: BigInt64Array;
   right: BigInt64Array;
   candidates: BigInt64Array;
   kinds: BigInt64Array;
 }
 
-/** Runs the model: a score for each candidate of each row, flattened row by row. */
+/**
+ * Runs the model on one word: a score for each candidate. Words are never scored together, because the int8 model
+ * quantizes its activations per batch, which would make a word's scores depend on the words beside it.
+ */
 export type Scorer = (inputs: ModelInputs) => Promise<Float32Array>;
 
 /** How far the best candidate must beat the typed word before it is swapped in, as in tinyfix_ar.engine.Thresholds. */
@@ -29,7 +31,6 @@ export interface EngineSettings {
   /** How many words after a word the model reads. The app sees only what has been typed so far. */
   visibleRight: number;
   thresholds: Thresholds;
-  batchSize: number;
 }
 
 export interface Judgement {
@@ -48,9 +49,11 @@ export interface Judgement {
 
 /** The value numpy uses for a padded candidate, so it never wins. */
 const PADDED_SCORE = -1e4;
-const PAD_ID = BigInt(PAD);
 
 export class Engine {
+  /** The scores of the last text, by what the model read for each word, so typing on only scores what changed. */
+  private lastScores: ReadonlyMap<string, Float32Array> = new Map();
+
   constructor(
     private readonly lexicon: Lexicon,
     private readonly score: Scorer,
@@ -73,61 +76,30 @@ export class Engine {
     return tokens.flatMap((token, position) => (this.lexicon.isJudged(token) ? [position] : []));
   }
 
-  /** Model inputs for the words at these positions, reading the words around them as they are in tokens. */
-  inputs(tokens: readonly string[], positions: readonly number[]): ModelInputs {
-    const tokenIds = tokens.map((token) => this.lexicon.tokenId(token));
-    const rows = positions.map((position) => {
-      const { left, right } = this.context(tokenIds, position);
-      const { ids, kinds } = this.lexicon.candidates(tokenIds[position]!);
-      return { left, right, candidates: ids, kinds };
-    });
-    const column = (name: keyof (typeof rows)[number]) =>
-      BigInt64Array.from(
-        rows.flatMap((row) => row[name]),
-        BigInt,
-      );
+  /** Model inputs for the word at a position, reading the words around it as they are in tokenIds. */
+  inputs(tokenIds: readonly number[], position: number): ModelInputs {
+    const { left, right } = this.context(tokenIds, position);
+    const { ids, kinds } = this.lexicon.candidates(tokenIds[position]!);
     return {
-      rows: rows.length,
-      left: column("left"),
-      right: column("right"),
-      candidates: column("candidates"),
-      kinds: column("kinds"),
+      left: BigInt64Array.from(left, BigInt),
+      right: BigInt64Array.from(right, BigInt),
+      candidates: BigInt64Array.from(ids, BigInt),
+      kinds: BigInt64Array.from(kinds, BigInt),
     };
   }
 
-  /** Judges every word with the words around it as they are in tokens, like Fixer.judge, in batches of the same size. */
-  async judge(tokens: readonly string[]): Promise<Judgement[]> {
-    const positions = this.judgedPositions(tokens);
-    const judgements: Judgement[] = [];
-    for (let start = 0; start < positions.length; start += this.settings.batchSize) {
-      const batch = positions.slice(start, start + this.settings.batchSize);
-      const inputs = this.inputs(tokens, batch);
-      judgements.push(...this.read(tokens, batch, inputs, await this.score(inputs)));
-    }
-    return judgements;
+  /** Judges every word with the words around it as they are in tokens, like Fixer.judge. */
+  judge(tokens: readonly string[]): Promise<Judgement[]> {
+    return this.read(tokens, false);
   }
 
   /**
    * The judgements that change the text, made left to right: each word is judged after the words before it have been
-   * fixed, and against the words after it as typed.
-   *
-   * The whole text is judged again after every change, not just the words that read the changed one. The int8 model
-   * quantizes its activations per batch, so a word's margin depends on the words scored alongside it, and only the
-   * same batches give the same margins as the Python engine.
+   * fixed, and against the words after it as typed. A later change can't affect a word judged that way, so each word is
+   * judged once.
    */
   async fix(tokens: readonly string[]): Promise<Judgement[]> {
-    const fixed = [...tokens];
-    let judgements = await this.judge(fixed);
-    const changes: Judgement[] = [];
-    for (let index = 0; index < judgements.length; index++) {
-      const judgement = judgements[index]!;
-      if (!this.changes(judgement)) continue;
-      changes.push(judgement);
-      fixed[judgement.position] = judgement.best;
-      const later = (await this.judge(fixed)).filter(({ position }) => position > judgement.position);
-      judgements = [...judgements.slice(0, index + 1), ...later];
-    }
-    return changes;
+    return (await this.read(tokens, true)).filter((judgement) => this.changes(judgement));
   }
 
   /** Whether the thresholds swap the best candidate in. */
@@ -136,32 +108,40 @@ export class Engine {
     return judgement.margin >= (judgement.misspelled ? misspelled : (valid[judgement.kind] ?? valid.default));
   }
 
-  private read(
-    tokens: readonly string[],
-    positions: readonly number[],
-    inputs: ModelInputs,
-    scores: Float32Array,
-  ): Judgement[] {
-    const width = this.lexicon.neighborsPerWord + 1;
-    if (scores.length !== positions.length * width) {
-      throw new Error(
-        `The model returned ${scores.length} scores for ${positions.length} words of ${width} candidates.`,
-      );
+  /** Judges the words left to right, each reading the words before it as typed or, when fixing, as fixed. */
+  private async read(tokens: readonly string[], fixing: boolean): Promise<Judgement[]> {
+    const tokenIds = tokens.map((token) => this.lexicon.tokenId(token));
+    const scores = new Map<string, Float32Array>();
+    const judgements: Judgement[] = [];
+    for (const position of this.judgedPositions(tokens)) {
+      const inputs = this.inputs(tokenIds, position);
+      const key = `${inputs.left},${inputs.right},${inputs.candidates[0]}`;
+      const wordScores = this.lastScores.get(key) ?? (await this.score(inputs));
+      scores.set(key, wordScores);
+      const judgement = this.pick(tokens[position]!, position, wordScores);
+      judgements.push(judgement);
+      if (fixing && this.changes(judgement)) tokenIds[position] = this.lexicon.tokenId(judgement.best);
     }
-    return positions.map((position, row) => {
-      const scoreAt = (column: number) =>
-        inputs.candidates[row * width + column] === PAD_ID ? PADDED_SCORE : scores[row * width + column]!;
-      let best = 1;
-      for (let column = 2; column < width; column++) if (scoreAt(column) > scoreAt(best)) best = column;
-      const typed = tokens[position]!;
-      return {
-        position,
-        typed,
-        best: this.lexicon.words[Number(inputs.candidates[row * width + best])]!,
-        margin: Math.fround(scoreAt(best) - scoreAt(0)),
-        kind: this.lexicon.kindName(Number(inputs.kinds[row * width + best])),
-        misspelled: !this.lexicon.isValid(this.lexicon.idOf(typed)!),
-      };
-    });
+    this.lastScores = scores;
+    return judgements;
+  }
+
+  private pick(typed: string, position: number, scores: Float32Array): Judgement {
+    const typedId = this.lexicon.tokenId(typed);
+    const { ids, kinds } = this.lexicon.candidates(typedId);
+    if (scores.length !== ids.length) {
+      throw new Error(`The model returned ${scores.length} scores for ${ids.length} candidates.`);
+    }
+    const scoreAt = (column: number) => (ids[column] === PAD ? PADDED_SCORE : scores[column]!);
+    let best = 1;
+    for (let column = 2; column < ids.length; column++) if (scoreAt(column) > scoreAt(best)) best = column;
+    return {
+      position,
+      typed,
+      best: this.lexicon.words[ids[best]!]!,
+      margin: Math.fround(scoreAt(best) - scoreAt(0)),
+      kind: this.lexicon.kindName(kinds[best]!),
+      misspelled: !this.lexicon.isValid(typedId),
+    };
   }
 }

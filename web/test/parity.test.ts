@@ -40,12 +40,13 @@ describe("model inputs, margins and fixes match tinyfix_ar.engine.Fixer", () => 
 
   for (const [group, groupCases] of cases) {
     it(`builds the same model inputs for ${group}`, () => {
-      for (const { text, tokens, judge } of groupCases) {
+      for (const { text, tokens, token_ids, judge } of groupCases) {
         const positions = engine.judgedPositions(tokens);
         assert.deepEqual(positions, judge.positions, `positions in ${JSON.stringify(text)}`);
-        const inputs = engine.inputs(tokens, positions);
+        const inputs = positions.map((position) => engine.inputs(token_ids, position));
         for (const name of ["left", "right", "candidates", "kinds"] as const) {
-          assert.deepEqual(Array.from(inputs[name], Number), judge[name], `${name} in ${JSON.stringify(text)}`);
+          const column = inputs.flatMap((word) => Array.from(word[name], Number));
+          assert.deepEqual(column, judge[name], `${name} in ${JSON.stringify(text)}`);
         }
       }
     });
